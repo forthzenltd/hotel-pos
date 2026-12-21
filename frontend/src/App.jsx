@@ -13,6 +13,7 @@ import Pos from './pages/Pos'
 import Reports from './pages/Reports'
 import Rooms from './pages/Rooms'
 import Settings from './pages/Settings'
+import Salary from './pages/Salary'
 
 // [module, path, label, page, short label for the phone's bottom bar]
 const NAV = [
@@ -22,6 +23,7 @@ const NAV = [
   ['rooms', '/rooms', 'Rooms', Rooms, 'Rooms'],
   ['inventory', '/stock', 'Stock', Inventory, 'Stock'],
   ['reports', '/reports', 'Reports', Reports, 'Reports'],
+  ['payroll', '/Salary', 'Salary', Salary, 'Salary'],
   ['settings', '/settings', 'Settings', Settings, 'Settings'],
 ]
 const ICON = { dashboard: 'dashboard', pos: 'pos', kitchen: 'kitchen', rooms: 'rooms', inventory: 'inventory', reports: 'reports', settings: 'settings' }
@@ -107,6 +109,7 @@ function Shell() {
         <main className="main">
           <Routes>
             {items.map(([m, path, , Page]) => <Route key={m} path={path + '/*'} element={<Page />} />)}
+            <Route path="/payroll/*" element={<Navigate to="/Salary" replace />} />
             <Route path="*" element={<Navigate to={first} replace />} />
           </Routes>
         </main>

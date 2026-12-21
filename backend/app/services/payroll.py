@@ -39,6 +39,8 @@ PROFILE_OF = {c[0]: c[7] for c in BUILTIN_COMPONENTS}
 DEFAULT_SETTINGS = {
     "use_attendance": "1",     # pay follows check-in / check-out records
     "weekly_off": "5",         # 0=Mon ... 5=Sat, 6=Sun. Comma separated.
+    "paid_weekly_off": "1",
+    "required_daily_hours": "6",
     "full_day_hours": "6",     # worked at least this many hours = full day
     "half_day_hours": "3",     # worked at least this many hours = half day
     "default_profile": "8384",
@@ -78,6 +80,25 @@ SLAB_DEFS = {
 
 def r2(x: float) -> float:
     return money(x)
+
+
+def configured_monthly_salary(db: Session, emp: PayEmployee) -> float:
+    """Use the explicit configured salary, or derive it from existing monthly salary components."""
+    configured = float(emp.monthly_salary or 0)
+    if configured > 0:
+        return configured
+    components = {c.code: c for c in db.query(PayComponent).filter(PayComponent.period == "monthly",
+                                                                   PayComponent.grp == "earning")}
+    total = 0.0
+    for code in ("basic", "grade", "allowance"):
+        component = components.get(code)
+        if not component:
+            continue
+        amount = db.query(PayAmount).filter(PayAmount.employee_id == emp.id,
+                                            PayAmount.component_id == component.id).first()
+        if amount:
+            total += float(amount.amount or 0)
+    return total
 
 
 # ------------------------------------------------------------------ settings and rules
@@ -197,10 +218,8 @@ def attendance_summary(db: Session, emp: PayEmployee, start: date, end: date, S:
             incomplete += kind == "incomplete"
             flagged.append({"date": r.work_date.isoformat(), "problem": kind})
     used = emp.track_attendance and S["use_attendance"] == "1"
-    absent = max(0.0, working - present) if used else 0.0
+    absent = 0.0
     warn = []
-    if used and not rows:
-        warn.append("No attendance records in this period - counted as absent.")
     if incomplete:
         warn.append(f"{incomplete} day(s) have a check-in but no check-out (not counted).")
     paid = days - absent
@@ -229,6 +248,66 @@ def monthly_amounts(db: Session, emp: PayEmployee, cfg: dict, inp: dict) -> dict
     return {"parts": parts, "gross": gross, "annual_items": annual_items}
 
 
+def attendance_month_salary(db: Session, emp: PayEmployee, start: date, end: date, S: dict) -> dict:
+    """Proportional salary from actual attendance hours, as required by the attendance payroll rules."""
+    monthly_salary = configured_monthly_salary(db, emp)
+
+    required = float(emp.required_daily_hours or float(S.get("required_daily_hours", 6)))
+    required = required if required > 0 else 6.0
+    calendar_days = (end - start).days + 1
+    hourly_rate = monthly_salary / (calendar_days * required) if calendar_days and required else 0.0
+
+    off_weekdays = {int(x) for x in str(S["weekly_off"]).split(",") if x.strip() != ""}
+    weekly_off_days = sum(1 for i in range(calendar_days) if (start + timedelta(days=i)).weekday() in off_weekdays)
+
+    actual_hours = 0.0
+    full_days = half_days = short_days = incomplete = 0
+    rows = db.query(PayAttendance).filter(PayAttendance.employee_id == emp.id,
+                                           PayAttendance.work_date >= start,
+                                           PayAttendance.work_date <= end).all()
+    for r in rows:
+        day = r.work_date
+        if day.weekday() in off_weekdays:
+            continue
+        if not r.check_in or not r.check_out:
+            incomplete += 1
+            continue
+        hours = min(float(r.hours or 0), required)
+        actual_hours += max(hours, 0.0)
+        if hours >= float(S["full_day_hours"]):
+            full_days += 1
+        elif hours >= float(S["half_day_hours"]):
+            half_days += 1
+        elif hours > 0:
+            short_days += 1
+
+    paid_weekly_off_hours = weekly_off_days * required if S["paid_weekly_off"] == "1" else 0.0
+    total_paid_hours = actual_hours + paid_weekly_off_hours
+    follows_attendance = emp.track_attendance and S["use_attendance"] == "1"
+    formula = eng.attendance_salary(monthly_salary, calendar_days, required, actual_hours, weekly_off_days,
+                                    S["paid_weekly_off"] == "1", follows_attendance)
+    final_salary = formula["final_salary"]
+
+    return {
+        "monthly_salary": formula["monthly_salary"],
+        "hourly_rate": formula["hourly_rate"],
+        "required_daily_hours": required,
+        "calendar_days": calendar_days,
+        "working_days": calendar_days - weekly_off_days,
+        "full_days": full_days,
+        "half_days": half_days,
+        "short_days": short_days,
+        "incomplete": incomplete,
+        "absent_days": 0,
+        "weekly_off_days": weekly_off_days,
+        "actual_working_hours": r2(actual_hours),
+        "paid_weekly_off_hours": r2(paid_weekly_off_hours),
+        "total_paid_hours": r2(total_paid_hours),
+        "final_salary": r2(final_salary),
+        "pay_follows_attendance": follows_attendance,
+    }
+
+
 def run_month(db: Session, label: str, start: date, end: date, user_id: int | None, fiscal_year: str) -> PayRun:
     S = pay_settings(db)
     cfgs: dict[str, dict] = {}
@@ -244,9 +323,10 @@ def run_month(db: Session, label: str, start: date, end: date, user_id: int | No
         inp = res["inputs_annual"]
         m = monthly_amounts(db, emp, cfg, inp)
         att = attendance_summary(db, emp, start, end, S)
-        factor = att["factor"]
+        attendance_pay = attendance_month_salary(db, emp, start, end, S)
+        factor = attendance_pay["final_salary"] / attendance_pay["monthly_salary"] if attendance_pay["monthly_salary"] else 1.0
         t = res["totals"]
-        gross = m["gross"] * factor
+        gross = attendance_pay["final_salary"]
         epf_rate = cfg["params"].get("employee_pf_rate", 0)
         emp_pf = (t["pf_base"] / 12) * epf_rate / 100 * factor if "employer_pf" in cfg["enabled"] else 0.0
         tax = t["monthly_tax"]
@@ -257,7 +337,7 @@ def run_month(db: Session, label: str, start: date, end: date, user_id: int | No
         warnings = list(att["warnings"])
         if net < 0:
             warnings.append("Take-home pay is negative: monthly tax is more than the pay after absence.")
-        detail = {"attendance": att, "monthly_parts": {k: r2(v) for k, v in m["parts"].items()}, "gross_full_month": r2(m["gross"]),
+        detail = {"attendance": att, "attendance_pay": attendance_pay, "monthly_parts": {k: r2(v) for k, v in m["parts"].items()}, "gross_full_month": r2(m["gross"]),
                   "annual_items": r2(m["annual_items"]), "split": split, "calc": res, "warnings": warnings,
                   "employee": res["employee"]}
         db.add(PayRunLine(run_id=run.id, employee_id=emp.id, employee_name=emp.name, profile_code=emp.profile_code,

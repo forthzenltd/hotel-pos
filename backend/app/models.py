@@ -353,6 +353,8 @@ class PayEmployee(Base):
     gender: Mapped[str] = mapped_column(String(1), default="M")  # M | F (8384 profile: female credit)
     ssf_member: Mapped[bool] = mapped_column(Boolean, default=False)  # contributes to Social Security Fund -> 1% SST waived
     track_attendance: Mapped[bool] = mapped_column(Boolean, default=True)  # pay follows check-in/out records
+    monthly_salary: Mapped[float] = mapped_column(Float, default=0)
+    required_daily_hours: Mapped[float] = mapped_column(Float, default=6)
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     is_demo: Mapped[bool] = mapped_column(Boolean, default=False)
     note: Mapped[str] = mapped_column(String(200), default="")
@@ -368,6 +370,15 @@ class PayAmount(Base):
     amount: Mapped[float] = mapped_column(Float, default=0)
     source: Mapped[str] = mapped_column(String(10), default="manual")  # manual | import
     updated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class PaySalaryHistory(Base):
+    __tablename__ = "pay_salary_history"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    employee_id: Mapped[int] = mapped_column(ForeignKey("pay_employees.id"))
+    effective_date: Mapped[date] = mapped_column(Date)
+    monthly_salary: Mapped[float] = mapped_column(Float)
+    required_daily_hours: Mapped[float] = mapped_column(Float)
 
 
 class PayBatch(Base):

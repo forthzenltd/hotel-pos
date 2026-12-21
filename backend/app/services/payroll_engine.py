@@ -28,6 +28,30 @@ sources = {component code: "manual" | "import"} - to label where each input came
 from __future__ import annotations
 
 
+def attendance_salary(monthly_salary: float, calendar_days: int, required_daily_hours: float,
+                      actual_working_hours: float, weekly_off_days: int, paid_weekly_off: bool,
+                      pay_follows_attendance: bool) -> dict:
+    """Calculate attendance-based salary without average hours or a fixed half-day amount."""
+    monthly_salary = float(monthly_salary)
+    required_daily_hours = float(required_daily_hours)
+    calendar_days = int(calendar_days)
+    hourly_rate = monthly_salary / (calendar_days * required_daily_hours) if calendar_days > 0 and required_daily_hours > 0 else 0.0
+    actual = max(float(actual_working_hours), 0.0)
+    paid_off = int(weekly_off_days) * required_daily_hours if paid_weekly_off else 0.0
+    total = actual + paid_off
+    final_salary = hourly_rate * total if pay_follows_attendance else monthly_salary
+    return {
+        "monthly_salary": round(monthly_salary, 2),
+        "hourly_rate": round(hourly_rate, 4),
+        "calendar_days": calendar_days,
+        "required_daily_hours": required_daily_hours,
+        "actual_working_hours": round(actual, 2),
+        "paid_weekly_off_hours": round(paid_off, 2),
+        "total_paid_hours": round(total, 2),
+        "final_salary": round(final_salary, 2),
+    }
+
+
 def n(x: float) -> str:
     """12,345.5 style number for formula text."""
     s = f"{x:,.2f}"

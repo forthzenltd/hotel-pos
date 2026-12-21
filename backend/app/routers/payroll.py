@@ -8,6 +8,7 @@ import re
 from datetime import date, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -15,7 +16,7 @@ from sqlalchemy.orm import Session
 from ..core import get_settings, need, now, row, today
 from ..db import get_db
 from ..models import (PayAmount, PayAttendance, PayBatch, PayComponent, PayEmployee, PayParam, PayProfile, PayRun,
-                      PayRunLine, PaySetting, PaySlab, User)
+                      PayRunLine, PaySalaryHistory, PaySetting, PaySlab, User)
 from ..services import payroll as svc
 from ..services import payroll_engine as eng
 
@@ -71,10 +72,11 @@ def profile_out(p: PayProfile) -> dict:
 def emp_out(db: Session, e: PayEmployee, users: dict, with_calc=True) -> dict:
     amounts = {}
     comps = {c.id: c.code for c in db.query(PayComponent)}
+    monthly_salary = svc.configured_monthly_salary(db, e)
     for a in db.query(PayAmount).filter(PayAmount.employee_id == e.id):
         if a.component_id in comps:
             amounts[comps[a.component_id]] = {"amount": a.amount, "source": a.source}
-    out = row(e, amounts=amounts, user_name=users.get(e.user_id, ""))
+    out = row(e, amounts=amounts, user_name=users.get(e.user_id, ""), monthly_salary=monthly_salary)
     if with_calc:
         try:
             r = svc.compute_employee(db, e)
@@ -270,6 +272,8 @@ class EmpIn(BaseModel):
     name_ne: str = ""
     user_id: int | None = None
     designation: str = ""
+    monthly_salary: float = Field(default=0, ge=0)
+    required_daily_hours: float = Field(default=6, gt=0)
     profile_code: str = "8384"
     tax_status: str = "single"
     gender: str = "M"
@@ -308,6 +312,11 @@ def employees(db: Session = Depends(get_db), user: User = Depends(guard)):
 def emp_add(body: EmpIn, db: Session = Depends(get_db), user: User = Depends(guard)):
     e = PayEmployee(**_emp_clean(db, body))
     db.add(e)
+    db.flush()
+    if body.monthly_salary:
+        basic = db.query(PayComponent).filter(PayComponent.code == "basic").first()
+        if basic:
+            db.add(PayAmount(employee_id=e.id, component_id=basic.id, amount=body.monthly_salary, source="manual", updated_at=now()))
     db.commit()
     return emp_out(db, e, users_map(db))
 
@@ -315,8 +324,21 @@ def emp_add(body: EmpIn, db: Session = Depends(get_db), user: User = Depends(gua
 @router.put("/employees/{eid}")
 def emp_edit(eid: int, body: EmpIn, db: Session = Depends(get_db), user: User = Depends(guard)):
     e = get_emp(db, eid)
+    salary_changed = abs(float(e.monthly_salary or 0) - body.monthly_salary) > 0.005
+    hours_changed = abs(float(e.required_daily_hours or 6) - body.required_daily_hours) > 0.005
     for k, v in _emp_clean(db, body, e).items():
         setattr(e, k, v)
+    if body.monthly_salary:
+        basic = db.query(PayComponent).filter(PayComponent.code == "basic").first()
+        if basic:
+            a = db.query(PayAmount).filter(PayAmount.employee_id == e.id, PayAmount.component_id == basic.id).first()
+            if a:
+                a.amount, a.source, a.updated_at = body.monthly_salary, "manual", now()
+            else:
+                db.add(PayAmount(employee_id=e.id, component_id=basic.id, amount=body.monthly_salary, source="manual", updated_at=now()))
+    if salary_changed or hours_changed:
+        db.add(PaySalaryHistory(employee_id=e.id, effective_date=now().date(), monthly_salary=body.monthly_salary,
+                                required_daily_hours=body.required_daily_hours))
     db.commit()
     return emp_out(db, e, users_map(db))
 
@@ -358,6 +380,8 @@ def emp_amounts(eid: int, body: AmountsIn, db: Session = Depends(get_db), user: 
             a.amount, a.source, a.updated_at = val, "manual", now()
         else:
             db.add(PayAmount(employee_id=e.id, component_id=c.id, amount=val, source="manual", updated_at=now()))
+        if code == "basic":
+            e.monthly_salary = float(val)
     db.commit()
     return emp_out(db, e, users_map(db))
 
@@ -447,7 +471,7 @@ def attendance_import(body: ImportIn, db: Session = Depends(get_db), user: User 
     by_code = {e.code.lower(): e for e in emps}
     by_name = {e.name.lower(): e for e in emps}
     result, good = [], []
-    seen = set()
+    seen = {}
     for d in rows:
         item = {"line": d["_line"], "employee": "", "date": "", "check_in": "", "check_out": "", "hours": 0, "ok": False, "message": ""}
         try:
@@ -464,6 +488,10 @@ def attendance_import(body: ImportIn, db: Session = Depends(get_db), user: User 
             cout = _parse_time(_pick(d, "check_out", "checkout", "out", "time_out", "clock_out", "out_time"), day)
             if not cin and not cout:
                 raise ValueError("Neither check-in nor check-out time")
+            existing = db.query(PayAttendance).filter(PayAttendance.employee_id == e.id,
+                                                       PayAttendance.work_date == day).first()
+            if existing and existing.source == "csv":
+                raise ValueError("Duplicate attendance import: this employee and date already exists")
             hours = 0.0
             if cin and cout:
                 if cout <= cin:
@@ -471,13 +499,38 @@ def attendance_import(body: ImportIn, db: Session = Depends(get_db), user: User 
                 hours = round((cout - cin).total_seconds() / 3600, 2)
                 if hours > 20:
                     raise ValueError(f"{hours} hours between check-in and check-out - please check the times")
-            if (e.id, day) in seen:
-                raise ValueError("Same employee and date appears twice in the file")
-            seen.add((e.id, day))
             item.update(check_in=cin.strftime("%H:%M") if cin else "", check_out=cout.strftime("%H:%M") if cout else "", hours=hours, ok=True)
             if not (cin and cout):
                 item["message"] = "Missing check-in or check-out: will not count as a worked day"
-            good.append((e, day, cin, cout, hours))
+            key = (e.id, day)
+            if key in seen:
+                old = seen[key]
+                intervals = []
+                if old[2] and old[3]:
+                    intervals.append((old[2], old[3]))
+                if cin and cout:
+                    intervals.append((cin, cout))
+                intervals.sort(key=lambda x: x[0])
+                merged = []
+                for start, end in intervals:
+                    if merged and start <= merged[-1][1]:
+                        merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+                    else:
+                        merged.append((start, end))
+                first_in = min((x[0] for x in merged), default=cin)
+                last_out = max((x[1] for x in merged), default=cout)
+                combined = round(sum((b - a).total_seconds() / 3600 for a, b in merged), 2)
+                old = (e, day, first_in, last_out, combined)
+                seen[key] = old
+                for i, g in enumerate(good):
+                    if g[0].id == e.id and g[1] == day:
+                        good[i] = old
+                        break
+                item.update(check_in=first_in.strftime("%H:%M"), check_out=last_out.strftime("%H:%M"), hours=combined,
+                            message="Combined with another session for this employee and date")
+            else:
+                seen[key] = (e, day, cin, cout, hours)
+                good.append((e, day, cin, cout, hours))
         except ValueError as ex:
             item["message"] = str(ex)
         result.append(item)
@@ -538,6 +591,34 @@ def attendance_list(employee_id: int | None = None, start: str | None = None, en
         out.append(row(a, employee=e.name, code=e.code, credit=credit, kind=kind,
                        check_in=a.check_in.strftime("%H:%M") if a.check_in else "", check_out=a.check_out.strftime("%H:%M") if a.check_out else ""))
     return out
+
+
+@router.get("/attendance/export")
+def attendance_export(employee_id: int | None = None, start: str | None = None, end: str | None = None,
+                      db: Session = Depends(get_db), user: User = Depends(guard)):
+    q = db.query(PayAttendance, PayEmployee).join(PayEmployee, PayEmployee.id == PayAttendance.employee_id)
+    if employee_id:
+        q = q.filter(PayAttendance.employee_id == employee_id)
+    if start:
+        q = q.filter(PayAttendance.work_date >= date.fromisoformat(start))
+    if end:
+        q = q.filter(PayAttendance.work_date <= date.fromisoformat(end))
+    S = svc.pay_settings(db)
+    stream = io.StringIO()
+    writer = csv.writer(stream)
+    writer.writerow(["Employee ID", "Employee Name", "Designation", "Date", "Check-in", "Check-out", "Working Hours", "Attendance Status"])
+    for a, e in q.order_by(PayAttendance.work_date.desc(), PayEmployee.code):
+        _, kind = svc.day_credit(a.hours, bool(a.check_in and a.check_out), S)
+        status = {"full": "Full Day", "half": "Half Day", "short": "Short Attendance", "incomplete": "Incomplete",
+                  "absent": "Absent"}.get(kind, "Absent")
+        writer.writerow([e.code, e.name, e.designation, a.work_date.isoformat(),
+                         a.check_in.strftime("%H:%M") if a.check_in else "",
+                         a.check_out.strftime("%H:%M") if a.check_out else "",
+                         round(a.hours, 2), status])
+    stream.seek(0)
+    return StreamingResponse(io.BytesIO(stream.getvalue().encode("utf-8-sig")),
+                             media_type="text/csv",
+                             headers={"Content-Disposition": 'attachment; filename="attendance.csv"'})
 
 
 class AttIn(BaseModel):
@@ -724,6 +805,32 @@ def get_run(db: Session, rid: int) -> PayRun:
 @router.get("/runs/{rid}")
 def run_get(rid: int, db: Session = Depends(get_db), user: User = Depends(guard)):
     return run_out(get_run(db, rid), lines=True)
+
+
+@router.get("/runs/{rid}/export")
+def run_export(rid: int, employee_id: int | None = None, db: Session = Depends(get_db), user: User = Depends(guard)):
+    run = get_run(db, rid)
+    stream = io.StringIO()
+    writer = csv.writer(stream)
+    writer.writerow(["Employee ID", "Employee Name", "Designation", "Monthly Salary", "Hourly Rate", "Working Days",
+                     "Full Days", "Half Days", "Short Attendance", "Absent Days", "Weekly Off Days",
+                     "Actual Working Hours", "Paid Weekly Off Hours", "Total Paid Hours", "Final Salary"])
+    for ln in run.lines:
+        if employee_id and ln.employee_id != employee_id:
+            continue
+        emp = db.get(PayEmployee, ln.employee_id)
+        detail = json.loads(ln.detail_json)
+        pay = detail.get("attendance_pay", {})
+        writer.writerow([emp.code if emp else ln.employee_id, ln.employee_name, emp.designation if emp else "",
+                         pay.get("monthly_salary", 0), pay.get("hourly_rate", 0),
+                         pay.get("working_days", 0), pay.get("full_days", 0), pay.get("half_days", 0),
+                         pay.get("short_days", 0), pay.get("absent_days", 0), pay.get("weekly_off_days", 0),
+                         pay.get("actual_working_hours", 0), pay.get("paid_weekly_off_hours", 0),
+                         pay.get("total_paid_hours", 0), pay.get("final_salary", ln.gross)])
+    stream.seek(0)
+    return StreamingResponse(io.BytesIO(stream.getvalue().encode("utf-8-sig")),
+                             media_type="text/csv",
+                             headers={"Content-Disposition": f'attachment; filename="payroll-{rid}.csv"'})
 
 
 @router.post("/runs/{rid}/finalize")

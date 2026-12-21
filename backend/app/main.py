@@ -64,6 +64,25 @@ def migrate():
             c.execute(text("ALTER TABLE stays ADD COLUMN cancel_reason VARCHAR(200) NOT NULL DEFAULT ''"))
         if stay_cols and "cancelled_by" not in stay_cols:
             c.execute(text("ALTER TABLE stays ADD COLUMN cancelled_by VARCHAR(80) NOT NULL DEFAULT ''"))
+        pay_emp_cols = {r[1] for r in c.execute(text("PRAGMA table_info(pay_employees)"))}
+        if pay_emp_cols and "monthly_salary" not in pay_emp_cols:
+            c.execute(text("ALTER TABLE pay_employees ADD COLUMN monthly_salary FLOAT NOT NULL DEFAULT 0"))
+        if pay_emp_cols and "required_daily_hours" not in pay_emp_cols:
+            c.execute(text("ALTER TABLE pay_employees ADD COLUMN required_daily_hours FLOAT NOT NULL DEFAULT 6"))
+        pay_emp_cols = {r[1] for r in c.execute(text("PRAGMA table_info(pay_employees)"))}
+        if "monthly_salary" in pay_emp_cols:
+            c.execute(text("""
+                UPDATE pay_employees
+                SET monthly_salary = COALESCE((
+                    SELECT SUM(pa.amount)
+                    FROM pay_amounts pa
+                    JOIN pay_components pc ON pc.id = pa.component_id
+                    WHERE pa.employee_id = pay_employees.id
+                      AND pc.code IN ('basic', 'grade', 'allowance')
+                      AND pc.period = 'monthly'
+                ), 0)
+                WHERE monthly_salary IS NULL OR monthly_salary = 0
+            """))
 
 
 @asynccontextmanager
